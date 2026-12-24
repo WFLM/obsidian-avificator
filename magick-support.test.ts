@@ -5,7 +5,7 @@ import {
   describeMagickSupport,
   isMagickReadError,
   parseFormatList,
-  parseFrameCount,
+  parseImageInfo,
 } from "./magick-support";
 
 const VERSION_OUTPUT = `Version: ImageMagick 7.1.1-41 Q16-HDRI x86_64 d7d490223:20241115 https://imagemagick.org
@@ -96,11 +96,14 @@ void test("reports other errors with the first line of their message", () => {
   ]);
 });
 
-void test("reads the frame count ImageMagick prints", () => {
-  assert.equal(parseFrameCount("3\n"), 3);
-  assert.equal(parseFrameCount("1\n"), 1);
-  assert.equal(parseFrameCount(""), null);
-  assert.equal(parseFrameCount("magick: no decode delegate\n"), null);
+void test("reads the frame count and size ImageMagick prints", () => {
+  assert.deepEqual(parseImageInfo("3 40 20\n"), { frameCount: 3, longSide: 40 });
+  assert.deepEqual(parseImageInfo("1 20 40\n"), { frameCount: 1, longSide: 40 });
+  assert.deepEqual(parseImageInfo("3\n"), { frameCount: 3, longSide: 0 });
+  // If it prints nothing it should, the image is taken as an ordinary one.
+  for (const output of ["", "magick: no decode delegate\n"]) {
+    assert.deepEqual(parseImageInfo(output), { frameCount: 1, longSide: 0 });
+  }
 });
 
 void test("takes an error ImageMagick itself reports for a read error", () => {

@@ -19,14 +19,18 @@ import {
   moment,
   normalizePath,
   setTooltip,
+  type DataWriteOptions,
   type Debouncer,
   type FileStats,
 } from "obsidian";
+import { isolateHistory, undo } from "@codemirror/commands";
+import { Transaction, type EditorState } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { basename, extname } from "node:path";
 import { promisify } from "node:util";
+import { isJpegWithoutEnd } from "./cut-jpeg";
 import {
   dropInsertsAddresses,
   parseFileUriList,
@@ -45,10 +49,13 @@ import {
   type TemplateSuggestion,
 } from "./file-name";
 import {
+  applyChanges,
+  differingPart,
   findImageEmbedTargets,
   findLinkTargets,
+  imageEmbedChanges,
   isFileNameTaken,
-  replaceImageEmbedLinks,
+  type TextChange,
 } from "./link-utils";
 import {
   FORMAT_EXTENSIONS,
@@ -56,18 +63,26 @@ import {
   canConvert,
   formatForExtension,
   isAnimatedPng,
+  isTurnedByExif,
   multiFrameKind,
   type ImageFormat,
   type MultiFrameKind,
 } from "./formats";
-import { buildConvertArgs, buildFrameCountArgs } from "./magick-args";
+import {
+  buildConvertArgs,
+  buildDecodeArgs,
+  buildImageInfoArgs,
+  type ConvertOptions,
+} from "./magick-args";
 import { keepEmbedsInQuotes } from "./quote-embeds";
 import {
   describeMagickError,
   describeMagickSupport,
   isMagickReadError,
+  isMissingPixels,
   parseFormatList,
-  parseFrameCount,
+  parseImageInfo,
+  type ImageInfo,
   type FormatSupport,
   type MagickStatus,
 } from "./magick-support";
@@ -101,11 +116,22 @@ const MOMENT_FORMAT_URL = "https://momentjs.com/docs/#/displaying/format/";
 // slow disk.
 const LINK_RETRY_COUNT = 20;
 const LINK_RETRY_DELAY_MS = 250;
+// Obsidian saves a note 2 seconds after an edit; this leaves some time to spare.
+const NOTE_SAVE_MS = 3_000;
+// By then Obsidian surely has read the links of an edited note.
+const NOTE_INDEX_MS = 30_000;
+// Obsidian passes a change in a table cell on to the cell's editor a moment later,
+// and loses it if the user types in that moment.
+const CELL_EDIT_MS = 100;
+const CELL_EDIT_ATTEMPTS = 5;
 // How long to wait for the next pasted or dropped image, and for all of them.
 const INSERT_WINDOW_MS = 10_000;
 const INSERT_WINDOW_MAX_MS = 60_000;
 
-const ORIGINAL_KEPT_FOR_LINKS = "The original was kept: other links point to it.";
+// The most that AVIF can hold. Obsidian may show less.
+const MAX_AVIF_SIDE = 65_536;
+
+const ORIGINAL_KEPT_FOR_LINKS = "The original was kept: it is still linked.";
 
 // AVIF is only renamed, so ImageMagick never reads it.
 const CONVERTIBLE_FORMATS = IMAGE_FORMATS.filter(canConvert);
@@ -128,7 +154,13 @@ const ANIMATED_IMAGE_ACTION_LABELS: Record<AnimatedImageAction, string> = {
   skip: "Leave as is",
 };
 
-type ConversionObstacle = MultiFrameKind | "unreadable";
+// Why an image can't be converted, for the notices.
+const OBSTACLE_TEXT = {
+  unreadable: "ImageMagick couldn't open it",
+  incomplete: "the file is cut off",
+  unshowable: "it is too large for Obsidian to show it as AVIF",
+};
+type ConversionObstacle = MultiFrameKind | keyof typeof OBSTACLE_TEXT;
 
 const FORMAT_ACTION_LABELS: Record<keyof FormatActions, string> = {
   rename: "Rename",
@@ -156,14 +188,117 @@ interface OutputTarget {
   vaultPath: string;
 }
 
-// Obsidian's Editor can't map screen coordinates to text, but its CodeMirror
-// view can, even while a table cell is edited. As in CodeMirror's own drop
-// handling, the nearest position is taken, so no selected text is replaced.
+// How to name an image, as set when it was added.
+interface Naming {
+  template: string;
+  replaceSpaces: boolean;
+  date: Date;
+  // Whether to rename an animated one.
+  animatedImageAction: AnimatedImageAction;
+}
+
+// The CodeMirror view in Obsidian's Editor. It has the whole note, even while a
+// table cell is edited.
+function codeMirrorOf(editor: Editor | undefined): EditorView | undefined {
+  return (editor as (Editor & { cm?: EditorView }) | undefined)?.cm;
+}
+
+// Obsidian's Editor can't map screen coordinates to text, but CodeMirror can. As
+// in its own drop handling, the nearest position is taken, so no selected text
+// is replaced.
 function moveCursorToDrop(evt: DragEvent, editor: Editor): void {
-  const view = (editor as Editor & { cm?: EditorView }).cm;
+  const view = codeMirrorOf(editor);
   if (!view) return;
   const offset = view.posAtCoords({ x: evt.clientX, y: evt.clientY }, false);
   editor.setCursor(editor.offsetToPos(offset));
+}
+
+// Also in a quote.
+function hasOnlyEmbeds(text: string): boolean {
+  const lines = text.split("\n").map((line) => line.replace(/^[\s>]+/, "").trimEnd());
+  const embeds = lines.filter((line) => line !== "");
+  return embeds.length > 0 && embeds.every((line) => /^!\[.*[\])]$/.test(line));
+}
+
+// Whether undo would remove the embeds before anything else but images.
+function wereAddedLast(start: EditorState, embeds: TextChange[]): boolean {
+  let state = start;
+  let ranges = embeds.map(({ from, to }) => ({ from, to }));
+  for (;;) {
+    const steps: Transaction[] = [];
+    // Only tells what it would do.
+    undo({ state, dispatch: (step) => steps.push(step) });
+    const [step] = steps;
+    if (!step) return false;
+    const { changes } = step;
+    let isOnlyEmbeds = true;
+    changes.iterChanges((from, to, _fromB, _toB, inserted) => {
+      ranges = ranges.filter((range) => range.from < from || range.to > to);
+      const removed = state.sliceDoc(from, to);
+      if (inserted.length > 0 || !hasOnlyEmbeds(removed)) isOnlyEmbeds = false;
+    });
+    if (ranges.length === 0) return true;
+    if (!isOnlyEmbeds) return false;
+    ranges = ranges.map(({ from, to }) => ({ from: changes.mapPos(from), to: changes.mapPos(to) }));
+    state = step.state;
+  }
+}
+
+// Changes embeds so that undo never brings back the link to the deleted original:
+// past the undo history. If the user has added nothing after the images, the new
+// embeds are a step of their own, and undo removes them first. Otherwise it goes
+// on with what was typed last, and the image stays. Each embed is changed as a
+// whole, or undoing its insertion would leave the new file name as text. The
+// cursor stays where it is even inside an embed, where the user may be typing a
+// width. Returns whether there was something to change, and all of it is changed.
+async function changeEmbeds(
+  view: EditorView,
+  findChanges: (content: string) => TextChange[]
+): Promise<boolean> {
+  for (let attempt = 0; ; attempt++) {
+    const { state } = view;
+    const content = state.doc.toString();
+    const changes = findChanges(content);
+    if (changes.length === 0) return attempt > 0;
+    if (attempt === CELL_EDIT_ATTEMPTS) return false;
+    const differences = state.changes(changes.map((change) => differingPart(content, change)));
+    const selection = state.selection.map(differences);
+    const pastHistory = Transaction.addToHistory.of(false);
+    // Obsidian passes the change on to a table cell that is being edited, an editor
+    // of its own in this one, and loses the second of two.
+    const isCellOpen = view.contentDOM.querySelector(".cm-editor") !== null;
+    if (isCellOpen || !wereAddedLast(state, changes)) {
+      view.dispatch([state.update({ changes, selection, annotations: pastHistory })]);
+      await sleep(CELL_EDIT_MS);
+      continue;
+    }
+    const removal = state.update({
+      changes: changes.map(({ from, to }) => ({ from, to })),
+      annotations: pastHistory,
+    });
+    const insertion = removal.state.update({
+      changes: changes.map(({ from, insert }) => ({ from: removal.changes.mapPos(from), insert })),
+      selection,
+      annotations: isolateHistory.of("full"),
+    });
+    // At once, so that nothing sees the text without the image.
+    view.dispatch([removal, insertion]);
+    await sleep(CELL_EDIT_MS);
+  }
+}
+
+// Chromium shows no AVIF with a side over 32,768 pixels, though it shows such PNG
+// and JPEG images. The bitmap is tiny to save memory; the image is decoded all
+// the same.
+async function canShowAvif(avif: ArrayBuffer): Promise<boolean> {
+  try {
+    const blob = new Blob([avif], { type: "image/avif" });
+    (await createImageBitmap(blob, { resizeWidth: 1, resizeHeight: 1 })).close();
+    return true;
+  } catch (error: unknown) {
+    console.warn("The AVIF can't be shown", { error });
+    return false;
+  }
 }
 
 // Obsidian types moment as a namespace, which TypeScript 7 won't call, but at
@@ -191,6 +326,13 @@ export default class AVIFicatorPlugin extends Plugin {
   settings: AVIFicatorSettings = { ...DEFAULT_SETTINGS };
   private readonly noteQueues = new Map<string, Promise<void>>();
   private readonly reservedOutputPaths = new Set<string>();
+  // When each note was last edited in a canvas card, a page preview, or a
+  // footnote in the sidebar.
+  private readonly lastEditsOutsidePanes = new WeakMap<TFile, number>();
+
+  // Notes with links that Obsidian may not know of yet.
+  private readonly recentTexts = new Map<TFile, { text: string; time: number }>();
+
   private readonly insertWindow = new InsertWindow(INSERT_WINDOW_MS, INSERT_WINDOW_MAX_MS);
   private statusBarItem: HTMLElement | null = null;
 
@@ -250,6 +392,9 @@ export default class AVIFicatorPlugin extends Plugin {
       })
     );
     this.registerEvent(
+      this.app.workspace.on("quick-preview", (note, text) => this.handleEditedNote(note, text))
+    );
+    this.registerEvent(
       this.app.workspace.on("editor-drop", (evt, editor, info) =>
         this.handleEditorDrop(evt, editor, info)
       )
@@ -301,8 +446,12 @@ export default class AVIFicatorPlugin extends Plugin {
     // dropped file; other files, such as synced notes, don't.
     if (!formatForExtension(file.extension)) return;
     const notePath = this.insertWindow.take(Date.now());
-    // Read now, so switching modes doesn't affect queued images.
+    // Read now, so changes don't affect queued images. While a new size is
+    // typed, for example, it is 1 for a moment.
     const plan = this.planImage(file.extension);
+    const options: ConvertOptions = { ...this.settings };
+    const { fileNameTemplate: template, replaceSpaces, animatedImageAction } = this.settings;
+    const naming = { template, replaceSpaces, date: new Date(), animatedImageAction };
     if (!notePath || !plan) return;
     const sourceNote = this.app.vault.getFileByPath(notePath);
     if (!sourceNote || sourceNote.extension !== "md") return;
@@ -310,8 +459,8 @@ export default class AVIFicatorPlugin extends Plugin {
     const { format, actions } = plan;
     await this.queueNoteOperation(sourceNote.path, () =>
       actions.convert
-        ? this.convertLinkedImage(file, sourceNote, format, actions.rename)
-        : this.renameLinkedImage(file, sourceNote)
+        ? this.convertLinkedImage(file, sourceNote, format, actions.rename, options, naming)
+        : this.renameLinkedImage(file, sourceNote, naming)
     );
   }
 
@@ -435,7 +584,9 @@ export default class AVIFicatorPlugin extends Plugin {
     file: TFile,
     sourceNote: TFile,
     format: ImageFormat,
-    rename: boolean
+    rename: boolean,
+    options: ConvertOptions,
+    naming: Naming
   ): Promise<void> {
     const adapter = this.app.vault.adapter;
     if (!(adapter instanceof FileSystemAdapter)) {
@@ -451,24 +602,36 @@ export default class AVIFicatorPlugin extends Plugin {
       if (!(await this.waitForImageLinks(sourceNote, file))) return;
       if (this.isLinkedFromOtherNotes(file, sourceNote)) return;
 
-      const obstacle = await this.findConversionObstacle(adapter, file, format);
+      const maxSide = options.limitImageSize ? options.maxImageSize : Infinity;
+      const obstacle = await this.findConversionObstacle(adapter, file, format, maxSide);
       if (obstacle) {
-        await this.handleUnconvertibleImage(file, sourceNote, obstacle, rename);
+        await this.handleUnconvertibleImage(file, sourceNote, obstacle, rename, naming);
         return;
       }
 
-      outputTarget = await this.reserveOutputTarget(file, sourceNote, "avif", rename);
+      outputTarget = await this.reserveOutputTarget(
+        file,
+        sourceNote,
+        "avif",
+        rename ? naming : null
+      );
       const originalPath = file.path;
       const originalStat = { ...file.stat };
       outputFile = await this.createAvif(
         adapter.getFullPath(file.path),
-        outputTarget.vaultPath
+        outputTarget.vaultPath,
+        options,
+        isTurnedByExif(new Uint8Array(await this.app.vault.readBinary(file)))
       );
+      if (!outputFile) {
+        await this.handleUnconvertibleImage(file, sourceNote, "unshowable", rename, naming);
+        return;
+      }
 
       // Slow encoding leaves time to edit or move the image. The AVIF would
       // then be outdated, or in the old folder.
       if (await this.hasChanged(file, originalPath, originalStat)) {
-        await this.removeGeneratedOutput(outputFile);
+        await this.removeGeneratedOutput(outputFile, sourceNote);
         new Notice(`Left as is: ${file.name} was changed or moved during conversion`);
         return;
       }
@@ -477,10 +640,10 @@ export default class AVIFicatorPlugin extends Plugin {
         sourceNote,
         file,
         originalPath,
-        outputTarget.fileName
+        outputFile
       );
       if (!linkUpdated) {
-        await this.removeGeneratedOutput(outputFile);
+        await this.removeGeneratedOutput(outputFile, sourceNote);
         new Notice("AVIF link was not updated; the original image was preserved");
         return;
       }
@@ -500,7 +663,7 @@ export default class AVIFicatorPlugin extends Plugin {
       new Notice(`Converted: ${outputTarget.fileName}`);
     } catch (error: unknown) {
       if (outputFile && !linkUpdated) {
-        await this.removeGeneratedOutput(outputFile);
+        await this.removeGeneratedOutput(outputFile, sourceNote);
       }
 
       console.error("AVIF conversion failed", {
@@ -521,11 +684,17 @@ export default class AVIFicatorPlugin extends Plugin {
   }
 
   // Added through the vault, the AVIF is reported while its name is still
-  // reserved, and never overwrites a file that took the name meanwhile.
-  private async createAvif(inputPath: string, vaultPath: string): Promise<TFile> {
+  // reserved, and never overwrites a file that took the name meanwhile. Returns
+  // null if Obsidian can't show the AVIF.
+  private async createAvif(
+    inputPath: string,
+    vaultPath: string,
+    options: ConvertOptions,
+    autoOrient = true
+  ): Promise<TFile | null> {
     const { stdout } = await execFileAsync(
       this.settings.magickPath,
-      buildConvertArgs(inputPath, this.settings),
+      buildConvertArgs(inputPath, options, autoOrient),
       {
         encoding: "buffer",
         // The whole AVIF is kept in memory for the vault anyway.
@@ -534,26 +703,40 @@ export default class AVIFicatorPlugin extends Plugin {
         windowsHide: true,
       }
     );
-    return await this.app.vault.createBinary(vaultPath, new Uint8Array(stdout).buffer);
+    const avif = new Uint8Array(stdout).buffer;
+    if (!(await canShowAvif(avif))) return null;
+    return await this.createOutput(vaultPath, avif);
+  }
+
+  private async createOutput(
+    vaultPath: string,
+    data: ArrayBuffer,
+    options?: DataWriteOptions
+  ): Promise<TFile> {
+    const file = await this.app.vault.createBinary(vaultPath, data, options);
+    // Obsidian returns null, despite its types, if the file is gone again.
+    if (!file) throw new Error("The new file is missing");
+    return file;
   }
 
   // AVIF shows only the first frame, so animated and multi-page images aren't
-  // converted, nor are ones ImageMagick can't open.
+  // converted, nor are ones that are cut off or that ImageMagick can't open.
   private async findConversionObstacle(
     adapter: FileSystemAdapter,
     file: TFile,
-    format: ImageFormat
+    format: ImageFormat,
+    maxSide: number
   ): Promise<ConversionObstacle | null> {
-    let frameCount: number;
+    let info: ImageInfo;
     try {
       const { stdout } = await execFileAsync(
         this.settings.magickPath,
-        buildFrameCountArgs(adapter.getFullPath(file.path)),
+        buildImageInfoArgs(adapter.getFullPath(file.path)),
         // Some formats are read in full even with -ping, so this may take as
         // long as the conversion.
         { timeout: CONVERSION_TIMEOUT_MS, windowsHide: true }
       );
-      frameCount = parseFrameCount(stdout) ?? 1;
+      info = parseImageInfo(stdout);
     } catch (error: unknown) {
       // If ImageMagick is missing or doesn't run, the conversion fails as a
       // whole and the original is kept.
@@ -562,30 +745,36 @@ export default class AVIFicatorPlugin extends Plugin {
       return "unreadable";
     }
 
-    const kind = multiFrameKind(format, frameCount);
+    const kind = multiFrameKind(format, info.frameCount);
     if (kind) return kind;
+    if (Math.min(info.longSide, maxSide) > MAX_AVIF_SIDE) return "unshowable";
 
+    const bytes = new Uint8Array(await this.app.vault.readBinary(file));
     // ImageMagick counts only the first frame of an animated PNG.
-    if (format === "PNG") {
-      const bytes = new Uint8Array(await this.app.vault.readBinary(file));
-      if (isAnimatedPng(bytes)) return "animated";
-    }
-    return null;
+    if (isAnimatedPng(bytes)) return "animated";
+    if (!isJpegWithoutEnd(bytes)) return null;
+    // ImageMagick converts a cut JPEG all the same, with the rest blank, and only
+    // warns; it refuses other cut files.
+    const { stderr } = await execFileAsync(
+      this.settings.magickPath,
+      buildDecodeArgs(adapter.getFullPath(file.path)),
+      { timeout: CONVERSION_TIMEOUT_MS, windowsHide: true }
+    );
+    return isMissingPixels(stderr) ? "incomplete" : null;
   }
 
   private async handleUnconvertibleImage(
     file: TFile,
     sourceNote: TFile,
     obstacle: ConversionObstacle,
-    rename: boolean
+    rename: boolean,
+    naming: Naming
   ): Promise<void> {
-    if (obstacle === "unreadable") {
-      if (rename) {
-        new Notice(`Can't convert ${file.name}: ImageMagick couldn't open it. Renaming only.`);
-        await this.renameLinkedImage(file, sourceNote);
-      } else {
-        new Notice(`Left as is: ImageMagick couldn't open ${file.name}`);
-      }
+    if (obstacle !== "animated" && obstacle !== "pages") {
+      new Notice(
+        `${rename ? "Renaming only" : "Left as is"}: can't convert ${file.name}: ${OBSTACLE_TEXT[obstacle]}`
+      );
+      if (rename) await this.renameLinkedImage(file, sourceNote, naming);
       return;
     }
     if (!rename) {
@@ -593,7 +782,7 @@ export default class AVIFicatorPlugin extends Plugin {
       return;
     }
 
-    let action = this.settings.animatedImageAction;
+    let action = naming.animatedImageAction;
     if (action === "ask") {
       action = await askMultiFrameAction(this.app, file.name, obstacle);
     } else if (action === "skip") {
@@ -601,13 +790,17 @@ export default class AVIFicatorPlugin extends Plugin {
     }
 
     if (action === "rename") {
-      await this.renameLinkedImage(file, sourceNote);
+      await this.renameLinkedImage(file, sourceNote, naming);
     }
   }
 
   // Copying instead of renaming keeps the original name taken until the links
   // are updated, so another image can't reuse it.
-  private async renameLinkedImage(file: TFile, sourceNote: TFile): Promise<void> {
+  private async renameLinkedImage(
+    file: TFile,
+    sourceNote: TFile,
+    naming: Naming
+  ): Promise<void> {
     const originalPath = file.path;
     let outputTarget: OutputTarget | null = null;
     let outputFile: TFile | null = null;
@@ -620,14 +813,15 @@ export default class AVIFicatorPlugin extends Plugin {
       outputTarget = await this.reserveOutputTarget(
         file,
         sourceNote,
-        file.extension.toLowerCase()
+        file.extension.toLowerCase(),
+        naming
       );
       // The template gives the name the image already has, or one that
       // differs only in case, which links ignore.
       if (outputTarget.vaultPath.toLowerCase() === originalPath.toLowerCase()) return;
       const originalStat = { ...file.stat };
       const data = await this.app.vault.readBinary(file);
-      outputFile = await this.app.vault.createBinary(outputTarget.vaultPath, data, {
+      outputFile = await this.createOutput(outputTarget.vaultPath, data, {
         ctime: originalStat.ctime,
         mtime: originalStat.mtime,
       });
@@ -635,7 +829,7 @@ export default class AVIFicatorPlugin extends Plugin {
       // Edited or moved meanwhile: the copy would be outdated, or in the old
       // folder.
       if (await this.hasChanged(file, originalPath, originalStat)) {
-        await this.removeGeneratedOutput(outputFile);
+        await this.removeGeneratedOutput(outputFile, sourceNote);
         new Notice(`Left as is: ${file.name} was changed or moved during renaming`);
         return;
       }
@@ -644,7 +838,7 @@ export default class AVIFicatorPlugin extends Plugin {
         sourceNote,
         file,
         originalPath,
-        outputTarget.fileName
+        outputFile
       );
       if (!linkUpdated) {
         throw new Error(`Link to ${originalPath} was not updated`);
@@ -666,7 +860,7 @@ export default class AVIFicatorPlugin extends Plugin {
       new Notice(`Renamed: ${outputTarget.fileName}`);
     } catch (error: unknown) {
       if (outputFile && !linkUpdated) {
-        await this.removeGeneratedOutput(outputFile);
+        await this.removeGeneratedOutput(outputFile, sourceNote);
       }
 
       console.error("Image rename failed", {
@@ -686,22 +880,22 @@ export default class AVIFicatorPlugin extends Plugin {
     }
   }
 
-  // Without renaming, the output keeps the image's own name.
+  // Without naming, the output keeps the image's own name.
   private async reserveOutputTarget(
     file: TFile,
     sourceNote: TFile,
     extension: string,
-    rename = true
+    naming: Naming | null
   ): Promise<OutputTarget> {
     const folderPath = file.path.substring(0, file.path.lastIndexOf("/") + 1);
-    const values = fileNameValues(sourceNote.basename, file.basename, new Date());
 
     for (let attempt = 0; ; attempt += 1) {
-      const stem = rename
-        ? buildFileStem(this.settings.fileNameTemplate, values, {
-            attempt,
-            replaceSpaces: this.settings.replaceSpaces,
-          })
+      const stem = naming
+        ? buildFileStem(
+            naming.template,
+            fileNameValues(sourceNote.basename, file.basename, naming.date),
+            { attempt, replaceSpaces: naming.replaceSpaces }
+          )
         : keepFileStem(file.basename, attempt);
       // As the vault saves it: no-break spaces as spaces, letters composed.
       const fileName = normalizePath(`${stem}.${extension}`);
@@ -731,10 +925,7 @@ export default class AVIFicatorPlugin extends Plugin {
     for (let attempt = 0; attempt < LINK_RETRY_COUNT; attempt += 1) {
       await this.saveOpenNote(note);
       const content = await this.app.vault.read(note);
-      const targets = findImageEmbedTargets(content, (target) =>
-        this.resolveLinkTarget(target, note) === image
-      );
-      if (targets.size > 0) return true;
+      if (this.isEmbedded(image, content, note)) return true;
 
       if (attempt < LINK_RETRY_COUNT - 1) {
         await sleep(LINK_RETRY_DELAY_MS);
@@ -748,15 +939,20 @@ export default class AVIFicatorPlugin extends Plugin {
     return false;
   }
 
+  private isEmbedded(image: TFile, content: string, note: TFile): boolean {
+    return findImageEmbedTargets(content, this.linksTo(image, note)).size > 0;
+  }
+
   // A freshly added image is linked only from its note. If other notes link
   // to it, it came some other way, such as with sync, and deleting it would
   // break their links.
   private isLinkedFromOtherNotes(image: TFile, note: TFile): boolean {
-    const linkingNote = Object.keys(this.app.metadataCache.resolvedLinks).find(
-      (notePath) =>
-        notePath !== note.path &&
-        (this.app.metadataCache.resolvedLinks[notePath]?.[image.path] ?? 0) > 0
-    );
+    const { resolvedLinks } = this.app.metadataCache;
+    const linkingNote =
+      Object.keys(resolvedLinks).find(
+        (notePath) =>
+          notePath !== note.path && (resolvedLinks[notePath]?.[image.path] ?? 0) > 0
+      ) ?? this.findRecentNoteLinkingTo(image, note);
     if (!linkingNote) return false;
     console.debug("Other notes link to the image; the original is kept", {
       imagePath: image.path,
@@ -764,6 +960,22 @@ export default class AVIFicatorPlugin extends Plugin {
       linkingNote,
     });
     return true;
+  }
+
+  private forgetOldTexts(): void {
+    for (const [note, { time }] of this.recentTexts) {
+      if (Date.now() - time > NOTE_INDEX_MS) this.recentTexts.delete(note);
+    }
+  }
+
+  private findRecentNoteLinkingTo(image: TFile, note: TFile): string | undefined {
+    this.forgetOldTexts();
+    for (const [other, { text }] of this.recentTexts) {
+      // The note may have been deleted since.
+      if (other === note || this.app.vault.getFileByPath(other.path) !== other) continue;
+      if (findLinkTargets(text, this.linksTo(image, other)).size > 0) return other.path;
+    }
+    return undefined;
   }
 
   // External edits may not have reached the TFile cache yet, so the file on
@@ -786,61 +998,139 @@ export default class AVIFicatorPlugin extends Plugin {
   // otherwise, such as in its properties.
   private async isOriginalStillLinked(original: TFile, note: TFile): Promise<boolean> {
     const content = await this.app.vault.read(note);
-    const isOriginal = (target: string): boolean =>
-      this.resolveLinkTarget(target, note) === original;
     return (
-      findLinkTargets(content, isOriginal).size > 0 ||
+      findLinkTargets(content, this.linksTo(original, note)).size > 0 ||
       this.isLinkedFromOtherNotes(original, note)
     );
   }
 
   // The original still exists, so every link can be resolved to the same file,
-  // including links added while the output was being created.
+  // including links added while the output was being created. Where the note is
+  // open, the links are changed in the editor: a changed file could be undone,
+  // would close the table cell the user types in, and the editor of a canvas card
+  // or a page preview ignores such changes while it has unsaved text, and then
+  // writes its own text over them.
   private async replaceImageLinks(
     note: TFile,
     originalFile: TFile,
     originalPath: string,
-    outputFileName: string
+    outputFile: TFile
   ): Promise<boolean> {
-    let replacementCount = 0;
-    await this.saveOpenNote(note);
-    await this.app.vault.process(note, (content) => {
+    const findChanges = (content: string): TextChange[] => {
       // Moved after the check: the link would point to the new folder.
-      if (originalFile.path !== originalPath) return content;
-      const result = replaceImageEmbedLinks(
+      if (originalFile.path !== originalPath) return [];
+      const changes = imageEmbedChanges(
         content,
-        outputFileName,
-        (target) => this.resolveLinkTarget(target, note) === originalFile
+        outputFile.name,
+        this.linksTo(originalFile, note)
       );
-      replacementCount = result.replacementCount;
-      return result.content;
-    });
-    return replacementCount > 0;
+      // The original is about to be deleted, so the link has to work.
+      return this.isEmbedded(outputFile, applyChanges(content, changes), note) ? changes : [];
+    };
+    await this.waitForUnsavedText(note);
+    const { view, pane } = this.findNoteEditor(note);
+    let isReplaced = view !== undefined && (await changeEmbeds(view, findChanges));
+    // The caller then sees in the file whether the original may be deleted.
+    if (isReplaced && pane) {
+      await pane.save().catch((error: unknown) => {
+        console.error("Could not save the note", { error, notePath: note.path });
+      });
+      // If the user has opened another note just then, the change is lost.
+      isReplaced = await this.isInNote(outputFile, note);
+    }
+    if (!isReplaced) {
+      await this.saveOpenNote(note);
+      await this.app.vault.process(note, (content) => {
+        const changes = findChanges(content);
+        isReplaced = changes.length > 0;
+        return applyChanges(content, changes);
+      });
+    }
+    // Obsidian saves the text of a canvas card or a page preview itself.
+    if (view && !pane) await sleep(NOTE_SAVE_MS);
+    return isReplaced || (await this.isInNote(outputFile, note));
   }
 
-  // Obsidian saves a note up to 2 seconds after an edit. Saving now puts a
-  // fresh link on disk and spares Obsidian merging unsaved typing with the
-  // plugin's change, which it reports with a notice.
-  private async saveOpenNote(note: TFile): Promise<void> {
-    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
-      if (leaf.view instanceof MarkdownView && leaf.view.file === note) {
-        await leaf.view.save();
+  // Obsidian reports every edit, but not where it is made.
+  private handleEditedNote(note: TFile, text: string): void {
+    this.forgetOldTexts();
+    this.recentTexts.set(note, { text, time: Date.now() });
+    if (this.app.workspace.activeEditor instanceof MarkdownView) return;
+    this.lastEditsOutsidePanes.set(note, Date.now());
+  }
+
+  // Obsidian saves the text of a footnote in the sidebar, and in some versions
+  // of a canvas card, up to 2 seconds after the user has left it. A link changed
+  // in the file before that would be lost. A card in use can be changed itself.
+  private async waitForUnsavedText(note: TFile): Promise<void> {
+    while (!this.isEditedInCard(note)) {
+      const lastEdit = this.lastEditsOutsidePanes.get(note);
+      if (lastEdit === undefined) return;
+      await sleep(Math.max(0, lastEdit + NOTE_SAVE_MS - Date.now()));
+      if (this.lastEditsOutsidePanes.get(note) === lastEdit) {
+        this.lastEditsOutsidePanes.delete(note);
       }
     }
   }
 
-  // The target comes decoded as Obsidian reads it. Obsidian itself resolves
-  // "./", "../", and "/" from the note.
-  private resolveLinkTarget(target: string, note: TFile): TFile | null {
-    const linkPath = getLinkpath(target).replace(/\\/g, "/");
-    return this.app.metadataCache.getFirstLinkpathDest(linkPath, note.path);
+  // Or in a page preview.
+  private isEditedInCard(note: TFile): boolean {
+    const { activeEditor } = this.app.workspace;
+    return activeEditor?.file === note && !(activeEditor instanceof MarkdownView);
   }
 
-  // The plugin has just made this file and nothing links to it, so it isn't
-  // kept in trash. Never throws, so that a failed cleanup doesn't hide why it
-  // was needed.
-  private async removeGeneratedOutput(outputFile: TFile): Promise<void> {
+  // The editor in use or, if the user has gone on to another note, the one of a
+  // pane. Without a pane, it is the editor of a canvas card or a page preview.
+  private findNoteEditor(note: TFile): { view?: EditorView; pane?: MarkdownView } {
+    const { activeEditor } = this.app.workspace;
+    if (this.isEditedInCard(note)) return { view: codeMirrorOf(activeEditor?.editor) };
+    const panes = this.app.workspace.getLeavesOfType("markdown").map((leaf) => leaf.view);
+    for (const pane of [activeEditor, ...panes]) {
+      // The reading view has an editor too, but doesn't use it.
+      if (!(pane instanceof MarkdownView) || pane.file !== note || pane.getMode() !== "source") {
+        continue;
+      }
+      const view = codeMirrorOf(pane.editor);
+      if (view) return { view, pane };
+    }
+    return {};
+  }
+
+  // Obsidian saves a note up to 2 seconds after an edit. Saving now puts a
+  // fresh link on disk and spares Obsidian merging unsaved typing with the
+  // plugin's change, which it reports with a notice. If the note is being edited,
+  // other panes with it follow a little behind. Obsidian would merge what they
+  // save with the newer text, and double some of it.
+  private async saveOpenNote(note: TFile): Promise<void> {
+    const { activeEditor } = this.app.workspace;
+    const isEdited = activeEditor?.file === note;
+    for (const { view } of this.app.workspace.getLeavesOfType("markdown")) {
+      if (!(view instanceof MarkdownView) || view.file !== note) continue;
+      if (!isEdited || view === activeEditor) await view.save();
+    }
+  }
+
+  // Tells the targets in the note that lead to the file. They come decoded as
+  // Obsidian reads them, and it resolves "./", "../", and "/" from the note.
+  private linksTo(file: TFile, note: TFile): (target: string) => boolean {
+    return (target) => {
+      const linkPath = getLinkpath(target).replace(/\\/g, "/");
+      return this.app.metadataCache.getFirstLinkpathDest(linkPath, note.path) === file;
+    };
+  }
+
+  // Also if only some of the links could be changed, or the note isn't saved yet.
+  private async isInNote(outputFile: TFile, note: TFile): Promise<boolean> {
+    const edited = this.findNoteEditor(note).view?.state.doc.toString() ?? "";
+    const saved = await this.app.vault.read(note).catch(() => "");
+    return [edited, saved].some((text) => this.isEmbedded(outputFile, text, note));
+  }
+
+  // The plugin has just made this file, so it isn't kept in trash. Never throws,
+  // so that a failed cleanup doesn't hide why it was needed.
+  private async removeGeneratedOutput(outputFile: TFile, note: TFile): Promise<void> {
     try {
+      if (await this.isInNote(outputFile, note)) return;
       await this.app.vault.delete(outputFile);
     } catch (cleanupError: unknown) {
       console.error("Failed to remove generated image output", {
@@ -851,7 +1141,32 @@ export default class AVIFicatorPlugin extends Plugin {
   }
 
   async loadSettings(): Promise<void> {
-    this.settings = parseSettings(await this.loadData());
+    const data: unknown = await this.loadData();
+    this.settings = parseSettings(data);
+    // Obsidian returns null if there is no file yet, and undefined if it can't
+    // be read. With the default settings, images would be converted even if the
+    // user has turned that off.
+    const isUnreadable = data === undefined && (await this.hasSettingsFile());
+    if (!isUnreadable) return;
+    this.settings.mode = "off";
+    new Notice(
+      "AVIFicator is off: its settings file is damaged. Choose the settings again.",
+      0
+    );
+  }
+
+  private async hasSettingsFile(): Promise<boolean> {
+    const { dir } = this.manifest;
+    return dir !== undefined && (await this.app.vault.adapter.exists(`${dir}/data.json`));
+  }
+
+  // They came with sync from another device.
+  async onExternalSettingsChange(): Promise<void> {
+    const data: unknown = await this.loadData();
+    // The file can't be read, for example because of a merge conflict in it.
+    if (!data) return;
+    this.settings = parseSettings(data);
+    this.updateStatusBar();
   }
 
   async saveSettings(): Promise<void> {

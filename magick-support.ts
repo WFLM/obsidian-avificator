@@ -58,10 +58,21 @@ export function describeMagickSupport(
   return lines;
 }
 
-// Reads the frame count that buildFrameCountArgs makes ImageMagick print.
-export function parseFrameCount(output: string): number | null {
-  const count = Number.parseInt(output, 10);
-  return Number.isNaN(count) ? null : count;
+export interface ImageInfo {
+  frameCount: number;
+  // In pixels, or 0 if it isn't known.
+  longSide: number;
+}
+
+// Reads what buildImageInfoArgs makes ImageMagick print.
+export function parseImageInfo(output: string): ImageInfo {
+  const [, frameCount = 1, width = 0, height = 0] = /^(\d+)(?: (\d+) (\d+))?/.exec(output) ?? [];
+  return { frameCount: Number(frameCount), longSide: Math.max(Number(width), Number(height)) };
+}
+
+// Tells it from the warning for a JPEG that lacks only its end marker.
+export function isMissingPixels(stderr: string): boolean {
+  return stderr.includes("premature end of data segment");
 }
 
 // ImageMagick ran and exited with an error, which when counting frames means

@@ -7,7 +7,12 @@ export interface ConvertOptions {
 }
 
 // The AVIF goes to standard output, so the plugin can add it to the vault.
-export function buildConvertArgs(inputPath: string, options: ConvertOptions): string[] {
+// Without autoOrient, the pixels are upright as they are, whatever the metadata says.
+export function buildConvertArgs(
+  inputPath: string,
+  options: ConvertOptions,
+  autoOrient = true
+): string[] {
   // -strip would also drop the ICC profile and shift colors of wide-gamut
   // photos, so remove every profile except ICC instead.
   const metadataArgs = options.stripMetadata ? ["+profile", "!icc,*"] : [];
@@ -21,7 +26,7 @@ export function buildConvertArgs(inputPath: string, options: ConvertOptions): st
     // Rotates the pixels as the EXIF orientation says, so the image stays
     // upright without it: older ImageMagick versions don't carry it over to
     // AVIF, and removing metadata drops it.
-    "-auto-orient",
+    ...(autoOrient ? ["-auto-orient"] : ["-orient", "TopLeft"]),
     ...metadataArgs,
     ...sizeArgs,
     "-quality",
@@ -34,7 +39,13 @@ export function buildConvertArgs(inputPath: string, options: ConvertOptions): st
 }
 
 // "magick identify" exists only in ImageMagick 7, while this also works with
-// ImageMagick 6's convert. -print writes the frame count once, not per frame.
-export function buildFrameCountArgs(inputPath: string): string[] {
-  return ["-ping", inputPath, "-print", "%n\n", "null:"];
+// ImageMagick 6's convert. -print writes the frame count and the size once, not
+// per frame.
+export function buildImageInfoArgs(inputPath: string): string[] {
+  return ["-ping", inputPath, "-print", "%n %w %h\n", "null:"];
+}
+
+// Shows the warnings that -ping doesn't.
+export function buildDecodeArgs(inputPath: string): string[] {
+  return [inputPath, "null:"];
 }

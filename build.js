@@ -6,5 +6,5 @@ require("esbuild").build({
   target: ["es2020"],
   // Obsidian provides these at runtime; a bundled copy of CodeMirror wouldn't
   // recognize Obsidian's editors.
-  external: ["obsidian", "@codemirror/state", "@codemirror/view"],
+  external: ["obsidian", "@codemirror/commands", "@codemirror/state", "@codemirror/view"],
 }).catch(() => process.exit(1));

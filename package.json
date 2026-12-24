@@ -10,6 +10,7 @@
     "test": "tsc --ignoreConfig --module node16 --moduleResolution node16 --target ES2020 --types node --skipLibCheck --outDir .test-dist *.test.ts && node --test .test-dist/*.test.js"
   },
   "devDependencies": {
+    "@codemirror/commands": "6.8.0",
     "@codemirror/state": "6.5.0",
     "@types/node": "^26.1.1",
     "esbuild": "^0.28.1",

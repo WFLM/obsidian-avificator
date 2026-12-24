@@ -125,8 +125,14 @@ by default, the plugin asks what to do:
 In **Rename only** mode, and for formats with only **Rename** checked, these
 images are renamed as usual.
 
-Images ImageMagick can't open are handled the same way, without asking: they
-are renamed if **Rename** is checked for the format, and left as is otherwise.
+Some other images can't be converted either: those ImageMagick can't open, JPEG
+files that are cut off, for example after a failed download, and images with a
+side over 32,768 pixels, which Obsidian couldn't show as AVIF. They are handled
+the same way, without asking: they are renamed if **Rename** is checked for the
+format, and left as is otherwise.
+
+Many Android phones can save a short video inside a photo. Only the photo itself
+is converted: the video is lost when the original in the vault is deleted.
 
 ## Settings
 

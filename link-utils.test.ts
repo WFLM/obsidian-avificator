@@ -1,11 +1,18 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import {
+  applyChanges,
+  differingPart,
   findImageEmbedTargets,
   findLinkTargets,
+  imageEmbedChanges,
   isFileNameTaken,
-  replaceImageEmbedLinks,
 } from "./link-utils";
+
+function replaceImageEmbedLinks(content: string, ...args: [string, (target: string) => boolean]) {
+  const changes = imageEmbedChanges(content, ...args);
+  return { content: applyChanges(content, changes), replacementCount: changes.length };
+}
 
 const matchesOriginal = (target: string): boolean =>
   target === "image.png" || target === "attachments/image.png";
@@ -73,6 +80,29 @@ void test("preserves Markdown alt text, path, and title", () => {
   assert.equal(result.replacementCount, 1);
 });
 
+// Obsidian decodes a target with decodeURI, which leaves "%2C" and the like.
+void test("writes Markdown links that lead to the file, whatever its name", () => {
+  // Not in a name, or not in one that can be linked.
+  const impossible = ["/", "\\", "#", "|"];
+  for (let code = 0x20; code < 0x7f; code++) {
+    const character = String.fromCharCode(code);
+    if (impossible.includes(character)) continue;
+    const name = `a${character}b${character}.avif`;
+    for (const link of ["![](image.png)", "![](<image.png>)", "![[image.png]]"]) {
+      const { content } = replaceImageEmbedLinks(link, name, matchesOriginal);
+      assert.deepEqual([...findImageEmbedTargets(content, () => true)], [name], content);
+    }
+  }
+});
+
+// As Obsidian writes such links itself.
+void test("keeps the letters of any language in a Markdown link", () => {
+  const { content } = replaceImageEmbedLinks(
+    "![](attachments/image.png)", "Заметка (1) 日本\u3000é 100%.avif", matchesOriginal
+  );
+  assert.equal(content, "![](attachments/Заметка%20%281%29%20日本%E3%80%80é%20100%25.avif)");
+});
+
 // A backslash could be matched two ways, which made the time double with
 // each one in an unclosed link.
 void test("skips an unclosed Markdown link with many backslashes quickly", () => {
@@ -101,6 +131,70 @@ void test("replaces a Markdown embed with parentheses in the file name", () => {
 
   assert.equal(result.content, '![](Note-20260723.avif) ![](Note-20260723.avif "Title")');
   assert.equal(result.replacementCount, 2);
+});
+
+// Otherwise the bar would start a new cell.
+void test("reads an embed whose bar is escaped, as in a table", () => {
+  const content = "| ![[attachments/image.png\\|100]] | [[image.png\\|Photo]] |";
+  const result = replaceImageEmbedLinks(content, "Note.avif", matchesOriginal);
+  assert.equal(result.content, "| ![[attachments/Note.avif\\|100]] | [[image.png\\|Photo]] |");
+  assert.deepEqual(
+    [...findLinkTargets(content, matchesOriginal)],
+    ["attachments/image.png", "image.png"]
+  );
+});
+
+void test("reads a Markdown embed with brackets in the alt text", () => {
+  const content = "![x [y] z](image.png) ![a \\] b](image.png) [x [y]](image.png)";
+  const result = replaceImageEmbedLinks(content, "Note.avif", matchesOriginal);
+  assert.equal(
+    result.content,
+    "![x [y] z](Note.avif) ![a \\] b](Note.avif) [x [y]](image.png)"
+  );
+  assert.deepEqual([...findLinkTargets(result.content, matchesOriginal)], ["image.png"]);
+});
+
+// Here "[y](image.png)" is a link of its own.
+void test("finds a link after an unclosed bracket", () => {
+  const content = "![x [y](image.png)";
+  assert.equal(replaceImageEmbedLinks(content, "Note.avif", matchesOriginal).content, content);
+  assert.deepEqual([...findLinkTargets(content, matchesOriginal)], ["image.png"]);
+});
+
+// Each of these leads to the image in Obsidian too.
+void test("finds every link that would break without the image", () => {
+  for (const content of [
+    "[![](image.png)](https://example.com)",
+    "[a [b](image.png)](https://example.com)",
+    "[a](b[c](image.png)",
+    "[[ ![[image.png]]",
+    "[[a|[[image.png]]",
+    '---\nphoto: "[[image.png|![[Note.avif]]]]"\n---',
+    "[a\nb](image.png)",
+    "[a]( image.png )",
+    "[a](\nimage.png)",
+    '[a](image.png\n"title")',
+    "[a](image\\.png)",
+    "[a][1]\n\n[1]: image.png",
+  ]) {
+    assert.deepEqual([...findLinkTargets(content, matchesOriginal)], ["image.png"], content);
+  }
+});
+
+// As if an image was pasted after a link that isn't finished yet.
+void test("replaces an embed after an unclosed wiki link", () => {
+  for (const start of ["[[", "![[", "![[a|", "[[a [b] "]) {
+    const result = replaceImageEmbedLinks(`${start}![[image.png]]`, "Note.avif", matchesOriginal);
+    assert.equal(result.content, `${start}![[Note.avif]]`);
+  }
+});
+
+void test("skips long runs of brackets quickly", () => {
+  const start = Date.now();
+  for (const part of ["![", "[a]", "[a ", "\\[", "![a](", "](a", "](()", "[["]) {
+    findLinkTargets(`![${part.repeat(3000)}`, () => true);
+  }
+  assert.ok(Date.now() - start < 1000);
 });
 
 void test("does not replace unrelated image embeds", () => {
@@ -162,4 +256,30 @@ void test("finds links of any kind, embedded or not, also in properties", () => 
     [...findLinkTargets("[Download](image%20one.png)", (target) => target === "image one.png")],
     ["image one.png"]
   );
+});
+
+// Regular expressions fail on such long targets, in WebKit even silently.
+void test("skips images that are in the text itself", () => {
+  const data = `![](data:image/png;base64,${"A".repeat(12_000_000)})`;
+  const content = `${data} ![](image.png) [see](image.png)\n[1]: image.png`;
+  assert.equal(imageEmbedChanges(content, "Note.avif", matchesOriginal).length, 1);
+  assert.deepEqual([...findLinkTargets(data, () => true)], []);
+  assert.deepEqual([...findLinkTargets(content, matchesOriginal)], ["image.png"]);
+});
+
+void test("changes each embed as a whole, in order and without overlaps", () => {
+  const content = "![a](image.png) x ![[image.png|300]] ![[image.png]](image.png)";
+  assert.deepEqual(imageEmbedChanges(content, "Note.avif", matchesOriginal), [
+    { from: 0, to: 15, insert: "![a](Note.avif)" },
+    { from: 18, to: 36, insert: "![[Note.avif|300]]" },
+    { from: 37, to: 51, insert: "![[Note.avif]]" },
+  ]);
+});
+
+void test("tells the part of a change that differs", () => {
+  const part = (before: string, insert: string) =>
+    differingPart(`..${before}..`, { from: 2, to: 2 + before.length, insert });
+  assert.deepEqual(part("![[b.png|30]]", "![[c.avif|30]]"), { from: 5, to: 10, insert: "c.avif" });
+  assert.deepEqual(part("aa", "aaa"), { from: 4, to: 4, insert: "a" });
+  assert.deepEqual(part("same", "same"), { from: 6, to: 6, insert: "" });
 });

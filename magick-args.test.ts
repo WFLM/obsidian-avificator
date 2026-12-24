@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { buildConvertArgs, buildFrameCountArgs, type ConvertOptions } from "./magick-args";
+import { buildConvertArgs, buildDecodeArgs, buildImageInfoArgs, type ConvertOptions } from "./magick-args";
 
 const BASE_OPTIONS: ConvertOptions = {
   quality: 80,
@@ -28,6 +28,15 @@ void test("removes metadata but keeps the color profile when asked", () => {
       "avif:-",
     ]
   );
+});
+
+void test("takes the pixels as they are if Obsidian ignores the orientation", () => {
+  assert.deepEqual(buildConvertArgs("/vault/in.png", BASE_OPTIONS, false).slice(0, 4), [
+    "/vault/in.png",
+    "-orient",
+    "TopLeft",
+    "-quality",
+  ]);
 });
 
 // Older ImageMagick versions don't carry the EXIF orientation over to AVIF.
@@ -91,14 +100,18 @@ void test("writes the AVIF to standard output", () => {
   ]);
 });
 
+void test("decodes an image without writing it", () => {
+  assert.deepEqual(buildDecodeArgs("/vault/in.jpg"), ["/vault/in.jpg", "null:"]);
+});
+
 // ImageMagick 6 has no "magick identify", only "convert", and -format with
 // info: would print the count once per frame.
-void test("prints the frame count once, without the identify subcommand", () => {
-  assert.deepEqual(buildFrameCountArgs("/vault/in.gif"), [
+void test("prints the frame count and size once, without the identify subcommand", () => {
+  assert.deepEqual(buildImageInfoArgs("/vault/in.gif"), [
     "-ping",
     "/vault/in.gif",
     "-print",
-    "%n\n",
+    "%n %w %h\n",
     "null:",
   ]);
 });

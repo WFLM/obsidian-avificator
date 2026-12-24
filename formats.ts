@@ -53,19 +53,32 @@ export function formatForExtension(extension: string): ImageFormat | null {
 
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 
-// ImageMagick reads only the first frame of an animated PNG, so the animation
-// is detected by the acTL chunk that must come before the image data.
-export function isAnimatedPng(bytes: Uint8Array): boolean {
-  if (!PNG_SIGNATURE.every((byte, index) => bytes[index] === byte)) return false;
+function isPng(bytes: Uint8Array): boolean {
+  return PNG_SIGNATURE.every((byte, index) => bytes[index] === byte);
+}
 
+// The type of the first chunk of a PNG that has one of these.
+function firstPngChunk(bytes: Uint8Array, types: string[]): string | null {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let offset = PNG_SIGNATURE.length;
   while (offset + 8 <= bytes.length) {
     const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8));
-    if (type === "acTL") return true;
-    if (type === "IDAT") return false;
+    if (types.includes(type)) return type;
     // Chunk length, type, data, and CRC.
     offset += 4 + 4 + view.getUint32(offset) + 4;
   }
-  return false;
+  return null;
+}
+
+// ImageMagick reads only the first frame of an animated PNG, so the animation
+// is detected by the acTL chunk that must come before the image data.
+export function isAnimatedPng(bytes: Uint8Array): boolean {
+  return isPng(bytes) && firstPngChunk(bytes, ["acTL", "IDAT"]) === "acTL";
+}
+
+// Whether Obsidian turns the image as its EXIF says. In a PNG it goes only by
+// the eXIf chunk, while ImageMagick also reads EXIF that older programs wrote as
+// text.
+export function isTurnedByExif(bytes: Uint8Array): boolean {
+  return !isPng(bytes) || firstPngChunk(bytes, ["eXIf"]) !== null;
 }

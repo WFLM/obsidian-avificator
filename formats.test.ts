@@ -69,6 +69,7 @@ void test("treats a PNG without an acTL chunk before IDAT as static", () => {
 
 void test("treats other or truncated data as not an animated PNG", () => {
   assert.equal(isAnimatedPng(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), false);
+  assert.equal(isAnimatedPng(new Uint8Array([...new Array<number>(8).fill(1), ...chunk("acTL")])), false);
   assert.equal(isAnimatedPng(png()), false);
   assert.equal(isAnimatedPng(png([0, 0, 0, 13, 73])), false);
 });
