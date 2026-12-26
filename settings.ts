@@ -30,6 +30,7 @@ export interface AVIFicatorSettings {
   formats: Record<ImageFormat, FormatActions>;
   fileNameTemplate: string;
   replaceSpaces: boolean;
+  shortFileNames: boolean;
   importDroppedFileLinks: boolean;
   showStatusBar: boolean;
 }
@@ -46,6 +47,7 @@ export const DEFAULT_SETTINGS: AVIFicatorSettings = {
   formats: allFormatActions(),
   fileNameTemplate: DEFAULT_FILE_NAME_TEMPLATE,
   replaceSpaces: true,
+  shortFileNames: false,
   importDroppedFileLinks: true,
   showStatusBar: true,
 };
@@ -147,6 +149,10 @@ export function parseSettings(storedData: unknown): AVIFicatorSettings {
       typeof stored.replaceSpaces === "boolean"
         ? stored.replaceSpaces
         : DEFAULT_SETTINGS.replaceSpaces,
+    shortFileNames:
+      typeof stored.shortFileNames === "boolean"
+        ? stored.shortFileNames
+        : DEFAULT_SETTINGS.shortFileNames,
     importDroppedFileLinks:
       typeof stored.importDroppedFileLinks === "boolean"
         ? stored.importDroppedFileLinks

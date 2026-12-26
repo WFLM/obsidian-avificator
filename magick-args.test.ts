@@ -39,6 +39,18 @@ void test("takes the pixels as they are if Obsidian ignores the orientation", ()
   ]);
 });
 
+// After the image is upright, so that its orientation isn't taken from there.
+void test("takes the metadata from the standard input if asked", () => {
+  assert.deepEqual(buildConvertArgs("/vault/in.tif", BASE_OPTIONS, true, true).slice(0, 5), [
+    "/vault/in.tif",
+    "-auto-orient",
+    "-profile",
+    "miff:-",
+    "-quality",
+  ]);
+  assert.ok(!buildConvertArgs("/vault/in.tif", BASE_OPTIONS).includes("-profile"));
+});
+
 // Older ImageMagick versions don't carry the EXIF orientation over to AVIF.
 void test("keeps metadata and size when both options are off, but turns the image upright", () => {
   assert.deepEqual(

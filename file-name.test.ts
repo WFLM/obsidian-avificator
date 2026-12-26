@@ -7,6 +7,7 @@ import {
   findPartialVariable,
   findUnknownVariable,
   insertVariable,
+  isShortFileName,
   keepFileStem,
   sanitizeFileStem,
   templateSuggestions,
@@ -38,15 +39,104 @@ void test("keeps combining marks, as in Hindi or in names from macOS", () => {
   assert.equal(sanitizeFileStem("cafe\u0301 menu", true), "cafe\u0301_menu");
 });
 
+void test("keeps the letters of different languages, but not their punctuation", () => {
+  for (const [title, name] of [
+    ["会議のメモ、第3回「計画」", "会議のメモ_第3回_計画"],
+    ["チーム・ミーティング\u3000時々", "チーム_ミーティング_時々"],
+    // As macOS writes it.
+    ["か\u3099くせい", "か\u3099くせい"],
+    ["회의 메모", "회의_메모"],
+    ["Straßenkarte: Zürich", "Straßenkarte_Zürich"],
+    ["¿Qué hacer mañana?", "Qué_hacer_mañana"],
+    ["Нататкі: «Вандроўка ў горы»", "Нататкі_Вандроўка_ў_горы"],
+    ["Σημειώσεις ομάδας", "Σημειώσεις_ομάδας"],
+    ["اجتماع الفريق", "اجتماع_الفريق"],
+    ["שָׁלוֹם, בית־ספר", "שָׁלוֹם_בית_ספר"],
+  ] as const) {
+    assert.equal(sanitizeFileStem(title, true), name);
+  }
+});
+
 void test("drops the invisible parts of emoji along with them", () => {
   assert.equal(sanitizeFileStem("Ideas ❤️", true), "Ideas");
   assert.equal(sanitizeFileStem("Plan 1️⃣", true), "Plan_1");
 });
 
-void test("cuts long titles and names to 100 bytes, between characters", () => {
-  assert.equal(sanitizeFileStem("x".repeat(300), true), "x".repeat(100));
-  assert.equal(sanitizeFileStem("Я".repeat(200), true), "Я".repeat(50));
-  assert.equal(sanitizeFileStem(`a${"я".repeat(60)}`, true), `a${"я".repeat(49)}`);
+void test("keeps a long title whole if the file name fits", () => {
+  assert.equal(
+    buildFileStem(
+      DEFAULT_FILE_NAME_TEMPLATE,
+      { ...VALUES, title: "é".repeat(114) },
+      WITH_UNDERSCORES
+    ),
+    `${"é".repeat(114)}-20261031143005123000`
+  );
+});
+
+void test("cuts a long title only as much as needed, between characters", () => {
+  // 250 bytes without the extension, 21 of them for "-20261031143005123000".
+  assert.equal(
+    buildFileStem(
+      DEFAULT_FILE_NAME_TEMPLATE,
+      { ...VALUES, title: `a${"я".repeat(126)}` },
+      WITH_UNDERSCORES
+    ),
+    `a${"я".repeat(114)}-20261031143005123000`
+  );
+});
+
+void test("doesn't cut a Japanese character in the middle", () => {
+  // They take 3 bytes each, and rare ones 4 bytes and two places in a string.
+  for (const [character, count] of [["会", 76], ["𠮷", 57]] as const) {
+    assert.equal(
+      buildFileStem(
+        DEFAULT_FILE_NAME_TEMPLATE,
+        { ...VALUES, title: character.repeat(80) },
+        WITH_UNDERSCORES
+      ),
+      `${character.repeat(count)}-20261031143005123000`
+    );
+  }
+});
+
+void test("cuts a title by what is left of it without emoji and punctuation", () => {
+  const stem = (title: string, isShort: boolean) =>
+    buildFileStem("{title}", { ...VALUES, title }, { ...WITH_UNDERSCORES, isShort });
+  assert.equal(stem("🎉 Plan 📌 ".repeat(24), true), `${"Plan_".repeat(23)}Plan`);
+  assert.equal(stem("会議、".repeat(45), false), `${"会議_".repeat(35)}会`);
+});
+
+void test("cuts the longer of the title and the original name", () => {
+  assert.equal(
+    buildFileStem(
+      "{title}-{original}",
+      { ...VALUES, title: "x".repeat(250), original: "IMG_1234" },
+      WITH_UNDERSCORES
+    ),
+    `${"x".repeat(241)}-IMG_1234`
+  );
+});
+
+void test("cuts a title used several times so that the whole name fits", () => {
+  assert.equal(
+    buildFileStem(
+      "{title}{title}{title}",
+      { ...VALUES, title: "x".repeat(200) },
+      WITH_UNDERSCORES
+    ),
+    "x".repeat(83 * 3)
+  );
+});
+
+void test("leaves room for the number when a long name is taken", () => {
+  assert.equal(
+    buildFileStem(
+      "{title}",
+      { ...VALUES, title: "x".repeat(250) },
+      { ...WITH_UNDERSCORES, attempt: 12 }
+    ),
+    `${"x".repeat(247)}_12`
+  );
 });
 
 void test("keeps names from long titles within the 255 bytes file systems allow", () => {
@@ -56,6 +146,49 @@ void test("keeps names from long titles within the 255 bytes file systems allow"
     WITH_UNDERSCORES
   );
   assert.ok(Buffer.byteLength(`${stem}.avif`) <= 255);
+});
+
+void test("cuts names to 143 bytes for encrypted folders", () => {
+  const short = { ...WITH_UNDERSCORES, isShort: true };
+  const stem = (template: string, title: string) =>
+    buildFileStem(template, { ...VALUES, title }, short);
+  assert.equal(stem("{title}", "x".repeat(200)), "x".repeat(138));
+  assert.equal(stem(DEFAULT_FILE_NAME_TEMPLATE, "会".repeat(80)), `${"会".repeat(39)}-20261031143005123000`);
+  assert.equal(stem("{title}", "Team meeting"), "Team_meeting");
+});
+
+void test("cuts names to a number of characters", () => {
+  const stem = (title: string, maxLength: number, isShort = false) =>
+    buildFileStem(
+      DEFAULT_FILE_NAME_TEMPLATE,
+      { ...VALUES, title },
+      { ...WITH_UNDERSCORES, isShort, maxLength }
+    ).replace("-20261031143005123000", "");
+  // 5 of them for the extension, and 21 for the date and the number.
+  assert.equal(stem("x".repeat(250), 200), "x".repeat(174));
+  assert.equal(stem("会".repeat(70), 60), "会".repeat(34));
+  assert.equal(stem("𠮷".repeat(40), 60), "𠮷".repeat(17));
+  assert.equal(stem("Team meeting", 60), "Team_meeting");
+  // Too few even without the title.
+  assert.equal(stem("x".repeat(250), 20), "x".repeat(229));
+  assert.equal(stem("x".repeat(250), 20, true), "x".repeat(117));
+});
+
+void test("doesn't cut a title that would make the name no shorter", () => {
+  // The rest of the template is too long by itself: for 143 bytes, and for 255.
+  for (const length of [140, 300]) {
+    const rest = "y".repeat(length);
+    assert.equal(
+      buildFileStem(`${rest}_{title}`, { ...VALUES, title: "Team" }, { ...WITH_UNDERSCORES, isShort: true }),
+      `${rest}_Team`
+    );
+  }
+});
+
+void test("tells whether a file name fits everywhere", () => {
+  assert.equal(isShortFileName(`${"x".repeat(138)}.avif`), true);
+  assert.equal(isShortFileName(`${"x".repeat(139)}.avif`), false);
+  assert.equal(isShortFileName(`${"é".repeat(70)}.avif`), false);
 });
 
 void test("builds the default name with milliseconds and a duplicate counter", () => {

@@ -8,10 +8,12 @@ export interface ConvertOptions {
 
 // The AVIF goes to standard output, so the plugin can add it to the vault.
 // Without autoOrient, the pixels are upright as they are, whatever the metadata says.
+// With hasMetadata, an image whose metadata is to be added comes to standard input.
 export function buildConvertArgs(
   inputPath: string,
   options: ConvertOptions,
-  autoOrient = true
+  autoOrient = true,
+  hasMetadata = false
 ): string[] {
   // -strip would also drop the ICC profile and shift colors of wide-gamut
   // photos, so remove every profile except ICC instead.
@@ -27,6 +29,7 @@ export function buildConvertArgs(
     // upright without it: older ImageMagick versions don't carry it over to
     // AVIF, and removing metadata drops it.
     ...(autoOrient ? ["-auto-orient"] : ["-orient", "TopLeft"]),
+    ...(hasMetadata ? ["-profile", "miff:-"] : []),
     ...metadataArgs,
     ...sizeArgs,
     "-quality",

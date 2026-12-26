@@ -22,6 +22,7 @@ import {
   type DataWriteOptions,
   type Debouncer,
   type FileStats,
+  type ToggleComponent,
 } from "obsidian";
 import { isolateHistory, undo } from "@codemirror/commands";
 import { Transaction, type EditorState } from "@codemirror/state";
@@ -39,6 +40,7 @@ import {
 import { InsertWindow, dropFileCount, pasteFileCount } from "./insert-window";
 import {
   buildFileStem,
+  isShortFileName,
   filterTemplateSuggestions,
   findPartialVariable,
   findUnknownVariable,
@@ -74,6 +76,7 @@ import {
   buildImageInfoArgs,
   type ConvertOptions,
 } from "./magick-args";
+import { lostMetadata } from "./lost-metadata";
 import { keepEmbedsInQuotes } from "./quote-embeds";
 import {
   describeMagickError,
@@ -131,6 +134,9 @@ const INSERT_WINDOW_MAX_MS = 60_000;
 // The most that AVIF can hold. Obsidian may show less.
 const MAX_AVIF_SIDE = 65_536;
 
+// On Windows, Obsidian can write files at longer paths, but doesn't show the images.
+const MAX_WINDOWS_PATH_LENGTH = 259;
+
 const ORIGINAL_KEPT_FOR_LINKS = "The original was kept: it is still linked.";
 
 // AVIF is only renamed, so ImageMagick never reads it.
@@ -186,12 +192,16 @@ const MULTI_FRAME_TEXT: Record<
 interface OutputTarget {
   fileName: string;
   vaultPath: string;
+  // Changes the name to a shorter one. Missing if this one is short enough for
+  // every disk.
+  shorten?: () => Promise<void>;
 }
 
 // How to name an image, as set when it was added.
 interface Naming {
   template: string;
   replaceSpaces: boolean;
+  shortFileNames: boolean;
   date: Date;
   // Whether to rename an animated one.
   animatedImageAction: AnimatedImageAction;
@@ -450,8 +460,11 @@ export default class AVIFicatorPlugin extends Plugin {
     // typed, for example, it is 1 for a moment.
     const plan = this.planImage(file.extension);
     const options: ConvertOptions = { ...this.settings };
-    const { fileNameTemplate: template, replaceSpaces, animatedImageAction } = this.settings;
-    const naming = { template, replaceSpaces, date: new Date(), animatedImageAction };
+    const { fileNameTemplate: template, replaceSpaces, shortFileNames, animatedImageAction } =
+      this.settings;
+    const naming = {
+      template, replaceSpaces, shortFileNames, date: new Date(), animatedImageAction,
+    };
     if (!notePath || !plan) return;
     const sourceNote = this.app.vault.getFileByPath(notePath);
     if (!sourceNote || sourceNote.extension !== "md") return;
@@ -617,11 +630,13 @@ export default class AVIFicatorPlugin extends Plugin {
       );
       const originalPath = file.path;
       const originalStat = { ...file.stat };
+      const { isTurned, metadata } = await this.readForConversion(file, options);
       outputFile = await this.createAvif(
         adapter.getFullPath(file.path),
-        outputTarget.vaultPath,
+        outputTarget,
         options,
-        isTurnedByExif(new Uint8Array(await this.app.vault.readBinary(file)))
+        isTurned,
+        metadata
       );
       if (!outputFile) {
         await this.handleUnconvertibleImage(file, sourceNote, "unshowable", rename, naming);
@@ -683,37 +698,77 @@ export default class AVIFicatorPlugin extends Plugin {
     }
   }
 
+  // Apart from the conversion, which would keep the whole image in memory.
+  private async readForConversion(
+    file: TFile,
+    { stripMetadata }: ConvertOptions
+  ): Promise<{ isTurned: boolean; metadata: Uint8Array | null }> {
+    const bytes = new Uint8Array(await this.app.vault.readBinary(file));
+    return {
+      isTurned: isTurnedByExif(bytes),
+      metadata: stripMetadata ? null : lostMetadata(bytes),
+    };
+  }
+
   // Added through the vault, the AVIF is reported while its name is still
   // reserved, and never overwrites a file that took the name meanwhile. Returns
   // null if Obsidian can't show the AVIF.
   private async createAvif(
     inputPath: string,
-    vaultPath: string,
+    target: OutputTarget,
     options: ConvertOptions,
-    autoOrient = true
+    autoOrient = true,
+    metadata: Uint8Array | null = null
   ): Promise<TFile | null> {
-    const { stdout } = await execFileAsync(
-      this.settings.magickPath,
-      buildConvertArgs(inputPath, options, autoOrient),
-      {
-        encoding: "buffer",
-        // The whole AVIF is kept in memory for the vault anyway.
-        maxBuffer: Infinity,
-        timeout: CONVERSION_TIMEOUT_MS,
-        windowsHide: true,
-      }
-    );
-    const avif = new Uint8Array(stdout).buffer;
+    const encode = (added: Uint8Array | null): Promise<Uint8Array> =>
+      this.runConversion(buildConvertArgs(inputPath, options, autoOrient, added !== null), added);
+    let output: Uint8Array;
+    try {
+      output = await encode(metadata);
+    } catch (error: unknown) {
+      // The metadata may be the reason, but not if ImageMagick was stopped for
+      // taking too long.
+      if (!metadata || (error as { killed?: boolean }).killed) throw error;
+      console.warn("Converting again without some of the metadata", { error, inputPath });
+      output = await encode(null);
+    }
+    const avif = new Uint8Array(output).buffer;
     if (!(await canShowAvif(avif))) return null;
-    return await this.createOutput(vaultPath, avif);
+    return await this.createOutput(target, avif);
+  }
+
+  private async runConversion(args: string[], input: Uint8Array | null): Promise<Uint8Array> {
+    const running = execFileAsync(this.settings.magickPath, args, {
+      encoding: "buffer",
+      // The whole AVIF is kept in memory for the vault anyway.
+      maxBuffer: Infinity,
+      timeout: CONVERSION_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    if (input) {
+      // If ImageMagick ends without reading all of it, its own error says why.
+      running.child.stdin?.on("error", () => undefined);
+      running.child.stdin?.end(input);
+    }
+    return (await running).stdout;
   }
 
   private async createOutput(
-    vaultPath: string,
+    target: OutputTarget,
     data: ArrayBuffer,
     options?: DataWriteOptions
   ): Promise<TFile> {
-    const file = await this.app.vault.createBinary(vaultPath, data, options);
+    let file: TFile;
+    try {
+      file = await this.app.vault.createBinary(target.vaultPath, data, options);
+    } catch (error: unknown) {
+      // Each system has its own error for a name too long for the disk. If the
+      // file is there, the reason is another one, such as a full disk.
+      if (!target.shorten || (await this.app.vault.adapter.exists(target.vaultPath))) throw error;
+      console.warn("Trying a shorter file name", { error, vaultPath: target.vaultPath });
+      await target.shorten();
+      return await this.createOutput(target, data, options);
+    }
     // Obsidian returns null, despite its types, if the file is gone again.
     if (!file) throw new Error("The new file is missing");
     return file;
@@ -821,7 +876,7 @@ export default class AVIFicatorPlugin extends Plugin {
       if (outputTarget.vaultPath.toLowerCase() === originalPath.toLowerCase()) return;
       const originalStat = { ...file.stat };
       const data = await this.app.vault.readBinary(file);
-      outputFile = await this.createOutput(outputTarget.vaultPath, data, {
+      outputFile = await this.createOutput(outputTarget, data, {
         ctime: originalStat.ctime,
         mtime: originalStat.mtime,
       });
@@ -880,6 +935,14 @@ export default class AVIFicatorPlugin extends Plugin {
     }
   }
 
+  // For a new file next to this one.
+  private maxNameLength(file: TFile): number {
+    const { adapter } = this.app.vault;
+    if (!Platform.isWin || !(adapter instanceof FileSystemAdapter)) return Infinity;
+    const folderLength = adapter.getFullPath(file.path).length - file.name.length;
+    return MAX_WINDOWS_PATH_LENGTH - folderLength;
+  }
+
   // Without naming, the output keeps the image's own name.
   private async reserveOutputTarget(
     file: TFile,
@@ -894,7 +957,12 @@ export default class AVIFicatorPlugin extends Plugin {
         ? buildFileStem(
             naming.template,
             fileNameValues(sourceNote.basename, file.basename, naming.date),
-            { attempt, replaceSpaces: naming.replaceSpaces }
+            {
+              attempt,
+              replaceSpaces: naming.replaceSpaces,
+              isShort: naming.shortFileNames,
+              maxLength: this.maxNameLength(file),
+            }
           )
         : keepFileStem(file.basename, attempt);
       // As the vault saves it: no-break spaces as spaces, letters composed.
@@ -913,7 +981,16 @@ export default class AVIFicatorPlugin extends Plugin {
       // Other images may be getting names at the same time, in any folder.
       if (isFree && !isFileNameTaken(fileName, [...this.reservedOutputPaths])) {
         this.reservedOutputPaths.add(vaultPath);
-        return { fileName, vaultPath };
+        const target: OutputTarget = { fileName, vaultPath };
+        if (naming && !naming.shortFileNames && !isShortFileName(fileName)) {
+          target.shorten = async () => {
+            const shorter = { ...naming, shortFileNames: true };
+            const next = await this.reserveOutputTarget(file, sourceNote, extension, shorter);
+            this.reservedOutputPaths.delete(vaultPath);
+            Object.assign(target, next, { shorten: undefined });
+          };
+        }
+        return target;
       }
     }
   }
@@ -1296,6 +1373,24 @@ class AVIFicatorSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
+  private toggleFor(
+    key:
+      | "showStatusBar"
+      | "importDroppedFileLinks"
+      | "replaceSpaces"
+      | "shortFileNames"
+      | "stripMetadata"
+      | "limitImageSize",
+    onSaved?: () => void
+  ) {
+    return (toggle: ToggleComponent) =>
+      toggle.setValue(this.plugin.settings[key]).onChange(async (value) => {
+        this.plugin.settings[key] = value;
+        await this.plugin.saveSettings();
+        onSaved?.();
+      });
+  }
+
   display(): void {
     const { containerEl } = this;
 
@@ -1322,15 +1417,7 @@ class AVIFicatorSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Show mode in status bar")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.showStatusBar)
-          .onChange(async (value) => {
-            this.plugin.settings.showStatusBar = value;
-            this.plugin.updateStatusBar();
-            await this.plugin.saveSettings();
-          })
-      );
+      .addToggle(this.toggleFor("showStatusBar", () => this.plugin.updateStatusBar()));
 
     new Setting(containerEl)
       .setName("Copy dragged images (file:/// links)")
@@ -1340,14 +1427,7 @@ class AVIFicatorSettingTab extends PluginSettingTab {
           "With this on, the image is copied into the vault."
         )
       )
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.importDroppedFileLinks)
-          .onChange(async (value) => {
-            this.plugin.settings.importDroppedFileLinks = value;
-            await this.plugin.saveSettings();
-          })
-      );
+      .addToggle(this.toggleFor("importDroppedFileLinks"));
 
     new Setting(containerEl).setName("File names").setHeading();
 
@@ -1384,7 +1464,11 @@ class AVIFicatorSettingTab extends PluginSettingTab {
       const stem = buildFileStem(
         this.plugin.settings.fileNameTemplate,
         fileNameValues("My note", "IMG_1234", new Date()),
-        { attempt: 0, replaceSpaces: this.plugin.settings.replaceSpaces }
+        {
+          attempt: 0,
+          replaceSpaces: this.plugin.settings.replaceSpaces,
+          isShort: this.plugin.settings.shortFileNames,
+        }
       );
       templatePreviewEl.setText(`Example: ${stem}.avif`);
     };
@@ -1411,15 +1495,17 @@ class AVIFicatorSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Replace spaces with underscores")
       .setDesc("My note → My_note")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.replaceSpaces)
-          .onChange(async (value) => {
-            this.plugin.settings.replaceSpaces = value;
-            await this.plugin.saveSettings();
-            updateTemplatePreview();
-          })
-      );
+      .addToggle(this.toggleFor("replaceSpaces", updateTemplatePreview));
+
+    new Setting(containerEl)
+      .setName("Limit file names to 143 bytes")
+      .setDesc(
+        descLines(
+          "For vaults that sync to Windows, or to an encrypted folder on Synology or QNAP.",
+          "Long note titles are cut shorter. Otherwise the limit is 255 bytes."
+        )
+      )
+      .addToggle(this.toggleFor("shortFileNames", updateTemplatePreview));
 
     new Setting(containerEl)
       .setName("Conversion")
@@ -1477,27 +1563,12 @@ class AVIFicatorSettingTab extends PluginSettingTab {
           "Color profiles are kept."
         )
       )
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.stripMetadata)
-          .onChange(async (value) => {
-            this.plugin.settings.stripMetadata = value;
-            await this.plugin.saveSettings();
-          })
-      );
+      .addToggle(this.toggleFor("stripMetadata"));
 
     new Setting(containerEl)
       .setName("Limit image size")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.limitImageSize)
-          .onChange(async (value) => {
-            this.plugin.settings.limitImageSize = value;
-            await this.plugin.saveSettings();
-            // Show or hide the maximum size field.
-            this.update();
-          })
-      );
+      // Shows or hides the maximum size field.
+      .addToggle(this.toggleFor("limitImageSize", () => this.update()));
 
     if (this.plugin.settings.limitImageSize) {
       const maxSizeSetting = new Setting(containerEl)
